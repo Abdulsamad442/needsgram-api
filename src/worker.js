@@ -98,6 +98,18 @@ async function setSetting(db, key, value) {
     .run();
 }
 
+async function runFirstCompatible(db, queries) {
+  let lastErr = null;
+  for (const [sql, binds] of queries) {
+    try {
+      return await db.prepare(sql).bind(...binds).run();
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
+}
+
 function mapOrder(row, paySetting) {
   const lines = JSON.parse(row.lines_json || '[]');
   const items = JSON.parse(row.items_json || '[]');
@@ -163,8 +175,15 @@ export default {
             img: p.img,
             count: Number(p.count || 1),
           })),
-          banners: banners.results || [],
-          announcements: anns.results || [],
+          banners: (banners.results || []).map((b) => ({
+            ...b,
+            text: b.text ?? b.subtitle ?? '',
+          })),
+          announcements: (anns.results || []).map((a) => ({
+            ...a,
+            text: a.text ?? a.body ?? '',
+            time: a.time ?? a.created_at ?? '',
+          })),
           serviceNumber,
           payment,
         });
@@ -412,14 +431,20 @@ export default {
         if (method === 'POST' && path === '/api/admin/products') {
           const p = await request.json();
           const id = p.id || uid('p_');
-          await db
-            .prepare(
+          await runFirstCompatible(db, [
+            [
               `INSERT INTO products (id, name, desc, price, old_price, cat, img, extra_images, count)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET name=excluded.name, desc=excluded.desc, price=excluded.price, old_price=excluded.old_price, cat=excluded.cat, img=excluded.img, extra_images=excluded.extra_images, count=excluded.count`
-            )
-            .bind(id, p.name, p.desc || '', Number(p.price || 0), Number(p.old || 0), p.cat || '', p.img || '', JSON.stringify(p.extraImages || []), Number(p.count || 1))
-            .run();
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, desc=excluded.desc, price=excluded.price, old_price=excluded.old_price, cat=excluded.cat, img=excluded.img, extra_images=excluded.extra_images, count=excluded.count`,
+              [id, p.name, p.desc || '', Number(p.price || 0), Number(p.old || 0), p.cat || '', p.img || '', JSON.stringify(p.extraImages || []), Number(p.count || 1)],
+            ],
+            [
+              `INSERT INTO products (id, name, desc, price, old_price, cat, img, count)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, desc=excluded.desc, price=excluded.price, old_price=excluded.old_price, cat=excluded.cat, img=excluded.img, count=excluded.count`,
+              [id, p.name, p.desc || '', Number(p.price || 0), Number(p.old || 0), p.cat || '', p.img || '', Number(p.count || 1)],
+            ],
+          ]);
           return json({ ok: true, id });
         }
 
@@ -476,20 +501,34 @@ export default {
         if (method === 'POST' && path === '/api/admin/banners') {
           const b = await request.json();
           const id = b.id || uid('b_');
-          await db
-            .prepare('INSERT INTO banners (id, title, subtitle, img) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, img=excluded.img')
-            .bind(id, b.title || '', b.text || b.subtitle || '', b.img || '')
-            .run();
-          return json({ ok: true, id });
+          const subtitle = b.text || b.subtitle || '';
+          const timeVal = b.time || nowIso();
+          await runFirstCompatible(db, [
+            [
+              'INSERT INTO banners (id, title, subtitle, img) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, img=excluded.img',
+              [id, b.title || '', subtitle, b.img || ''],
+            ],
+            [
+              'INSERT INTO banners (id, title, text, img) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, text=excluded.text, img=excluded.img',
+              [id, b.title || '', subtitle, b.img || ''],
+            ],
+            [
+              'INSERT INTO banners (id, title, img) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, img=excluded.img',
+              [id, b.title || '', b.img || ''],
+            ],
+          ]);
+          return json({ ok: true, id, time: timeVal });
         }
 
         const banPatchMatch = path.match(/^\/api\/admin\/banners\/([^/]+)$/);
         if (method === 'PATCH' && banPatchMatch) {
           const b = await request.json();
-          await db
-            .prepare('UPDATE banners SET title = ?, subtitle = ?, img = ? WHERE id = ?')
-            .bind(b.title || '', b.text || b.subtitle || '', b.img || '', banPatchMatch[1])
-            .run();
+          const subtitle = b.text || b.subtitle || '';
+          await runFirstCompatible(db, [
+            ['UPDATE banners SET title = ?, subtitle = ?, img = ? WHERE id = ?', [b.title || '', subtitle, b.img || '', banPatchMatch[1]]],
+            ['UPDATE banners SET title = ?, text = ?, img = ? WHERE id = ?', [b.title || '', subtitle, b.img || '', banPatchMatch[1]]],
+            ['UPDATE banners SET title = ?, img = ? WHERE id = ?', [b.title || '', b.img || '', banPatchMatch[1]]],
+          ]);
           return json({ ok: true });
         }
 
@@ -502,10 +541,22 @@ export default {
         if (method === 'POST' && path === '/api/admin/announcements') {
           const a = await request.json();
           const id = a.id || uid('a_');
-          await db
-            .prepare('INSERT INTO announcements (id, title, body, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body')
-            .bind(id, a.title || '', a.text || a.body || '', nowIso())
-            .run();
+          const textVal = a.text || a.body || '';
+          const timeVal = a.time || nowIso();
+          await runFirstCompatible(db, [
+            [
+              'INSERT INTO announcements (id, title, text, img, time) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, text=excluded.text, img=excluded.img',
+              [id, a.title || '', textVal, a.img || '', timeVal],
+            ],
+            [
+              'INSERT INTO announcements (id, title, body, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body',
+              [id, a.title || '', textVal, timeVal],
+            ],
+            [
+              'INSERT INTO announcements (id, title, text, time) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, text=excluded.text',
+              [id, a.title || '', textVal, timeVal],
+            ],
+          ]);
           return json({ ok: true, id });
         }
 
