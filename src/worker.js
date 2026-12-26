@@ -1,7 +1,7 @@
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
+  'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type,Authorization',
 };
 
@@ -151,6 +151,7 @@ export default {
         const banners = await db.prepare('SELECT * FROM banners ORDER BY rowid ASC').all();
         const anns = await db.prepare('SELECT * FROM announcements ORDER BY rowid DESC').all();
         const serviceNumber = await getSetting(db, 'service_number', '');
+        const payment = await getSetting(db, 'payment', null);
         return json({
           products: (prods.results || []).map((p) => ({
             id: p.id,
@@ -165,6 +166,7 @@ export default {
           banners: banners.results || [],
           announcements: anns.results || [],
           serviceNumber,
+          payment,
         });
       }
 
@@ -305,7 +307,7 @@ export default {
           const banners = await db.prepare('SELECT * FROM banners ORDER BY rowid ASC').all();
           const anns = await db.prepare('SELECT * FROM announcements ORDER BY rowid DESC').all();
           const customers = await db.prepare('SELECT uid, phone, name, joined FROM customers ORDER BY rowid DESC').all();
-          const payment = await getSetting(db, 'payment', { bank: '', accountName: '', accountNumber: '' });
+          const payment = await getSetting(db, 'payment', { bank: '', acc: '', name: '' });
           const serviceNumber = await getSetting(db, 'service_number', '');
           const chats = await loadChatsMap(db);
           return json({
@@ -325,9 +327,86 @@ export default {
             banners: banners.results || [],
             announcements: anns.results || [],
             customers: customers.results || [],
+            memberCount: (customers.results || []).length,
             payment,
             serviceNumber,
           });
+        }
+
+        if (method === 'GET' && path === '/api/admin/settings') {
+          const payment = await getSetting(db, 'payment', { bank: '', acc: '', name: '' });
+          const serviceNumber = await getSetting(db, 'service_number', '');
+          const countRow = await db.prepare('SELECT COUNT(*) AS cnt FROM customers').first();
+          return json({
+            payment,
+            serviceNumber,
+            memberCount: Number(countRow?.cnt || 0),
+          });
+        }
+
+        if (method === 'PUT' && path === '/api/admin/settings/service-number') {
+          const b = await request.json();
+          const serviceNumber = String(b.serviceNumber ?? '').trim();
+          await setSetting(db, 'service_number', serviceNumber);
+          return json({ ok: true, serviceNumber });
+        }
+
+        if (method === 'PUT' && path === '/api/admin/settings/payment') {
+          const b = await request.json();
+          const payment = {
+            bank: String(b.bank ?? '').trim(),
+            acc: String(b.acc ?? '').trim(),
+            name: String(b.name ?? '').trim(),
+          };
+          await setSetting(db, 'payment', payment);
+          return json({ ok: true, payment });
+        }
+
+        if (method === 'POST' && path === '/api/admin/settings') {
+          const b = await request.json();
+          if (b.payment !== undefined) await setSetting(db, 'payment', b.payment);
+          if (b.serviceNumber !== undefined) await setSetting(db, 'service_number', b.serviceNumber);
+          return json({ ok: true });
+        }
+
+        if (method === 'GET' && path === '/api/admin/orders') {
+          const payment = await getSetting(db, 'payment', null);
+          const rows = await db.prepare('SELECT * FROM orders ORDER BY rowid DESC').all();
+          return json({ orders: (rows.results || []).map((r) => mapOrder(r, payment)) });
+        }
+
+        if (method === 'GET' && path === '/api/admin/requests') {
+          return json({ requests: [] });
+        }
+
+        const feeMatch = path.match(/^\/api\/admin\/orders\/([^/]+)\/fee$/);
+        if (method === 'POST' && feeMatch) {
+          const b = await request.json();
+          const row = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(feeMatch[1]).first();
+          if (!row) return json({ error: 'not_found' }, 404);
+          const fee = Number(b.deliveryFee || 0);
+          const total = Number(row.subtotal || 0) + fee;
+          await db.prepare('UPDATE orders SET delivery_fee = ?, total = ? WHERE id = ?').bind(String(fee), total, feeMatch[1]).run();
+          return json({ ok: true, deliveryFee: fee, total });
+        }
+
+        const statusMatch = path.match(/^\/api\/admin\/orders\/([^/]+)\/status$/);
+        if (method === 'POST' && statusMatch) {
+          const b = await request.json();
+          await db.prepare('UPDATE orders SET status = ? WHERE id = ?').bind(String(b.status || ''), statusMatch[1]).run();
+          return json({ ok: true });
+        }
+
+        const payConfMatch = path.match(/^\/api\/admin\/orders\/([^/]+)\/confirm-payment$/);
+        if (method === 'POST' && payConfMatch) {
+          await db.prepare("UPDATE orders SET paid = 1, status = 'Order Processing' WHERE id = ?").bind(payConfMatch[1]).run();
+          return json({ ok: true });
+        }
+
+        const orderChatGetMatch = path.match(/^\/api\/admin\/orders\/([^/]+)\/chat$/);
+        if (method === 'GET' && orderChatGetMatch) {
+          const res = await db.prepare('SELECT * FROM order_chats WHERE order_id = ? ORDER BY rowid ASC').bind(orderChatGetMatch[1]).all();
+          return json({ messages: (res.results || []).map((r) => ({ from: r.sender, text: r.text, time: r.time })) });
         }
 
         if (method === 'POST' && path === '/api/admin/products') {
@@ -342,6 +421,16 @@ export default {
             .bind(id, p.name, p.desc || '', Number(p.price || 0), Number(p.old || 0), p.cat || '', p.img || '', JSON.stringify(p.extraImages || []), Number(p.count || 1))
             .run();
           return json({ ok: true, id });
+        }
+
+        const prodPatchMatch = path.match(/^\/api\/admin\/products\/([^/]+)$/);
+        if (method === 'PATCH' && prodPatchMatch) {
+          const p = await request.json();
+          await db
+            .prepare('UPDATE products SET price = ?, old_price = ? WHERE id = ?')
+            .bind(Number(p.price || 0), Number(p.old || 0), prodPatchMatch[1])
+            .run();
+          return json({ ok: true });
         }
 
         const prodDelMatch = path.match(/^\/api\/admin\/products\/([^/]+)$/);
@@ -389,9 +478,19 @@ export default {
           const id = b.id || uid('b_');
           await db
             .prepare('INSERT INTO banners (id, title, subtitle, img) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, img=excluded.img')
-            .bind(id, b.title || '', b.subtitle || '', b.img || '')
+            .bind(id, b.title || '', b.text || b.subtitle || '', b.img || '')
             .run();
           return json({ ok: true, id });
+        }
+
+        const banPatchMatch = path.match(/^\/api\/admin\/banners\/([^/]+)$/);
+        if (method === 'PATCH' && banPatchMatch) {
+          const b = await request.json();
+          await db
+            .prepare('UPDATE banners SET title = ?, subtitle = ?, img = ? WHERE id = ?')
+            .bind(b.title || '', b.text || b.subtitle || '', b.img || '', banPatchMatch[1])
+            .run();
+          return json({ ok: true });
         }
 
         const banDelMatch = path.match(/^\/api\/admin\/banners\/([^/]+)$/);
@@ -405,7 +504,7 @@ export default {
           const id = a.id || uid('a_');
           await db
             .prepare('INSERT INTO announcements (id, title, body, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body')
-            .bind(id, a.title || '', a.body || '', nowIso())
+            .bind(id, a.title || '', a.text || a.body || '', nowIso())
             .run();
           return json({ ok: true, id });
         }
@@ -413,13 +512,6 @@ export default {
         const annDelMatch = path.match(/^\/api\/admin\/announcements\/([^/]+)$/);
         if (method === 'DELETE' && annDelMatch) {
           await db.prepare('DELETE FROM announcements WHERE id = ?').bind(annDelMatch[1]).run();
-          return json({ ok: true });
-        }
-
-        if (method === 'POST' && path === '/api/admin/settings') {
-          const b = await request.json();
-          if (b.payment !== undefined) await setSetting(db, 'payment', b.payment);
-          if (b.serviceNumber !== undefined) await setSetting(db, 'service_number', b.serviceNumber);
           return json({ ok: true });
         }
       }
