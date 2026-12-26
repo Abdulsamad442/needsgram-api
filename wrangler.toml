@@ -1,0 +1,8 @@
+name = "needsgram-api"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "needsgram_db"
+database_id = "a78694c1-f3d8-48ba-b633-340b685422b6"
